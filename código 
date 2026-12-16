@@ -1,0 +1,501 @@
+//! My Lyrics para o Sunrise: mostra na tela a letra sincronizada (.lrc) de uma musica que voce toca por conta
+//! propria. Nao detecta a musica: voce escolhe o arquivo e acerta o tempo por teclas.
+//!
+//! Escrito do zero. As chamadas da API (`mod_api`) seguem as assinaturas vistas em outro mod do mesmo SDK
+//! (Hooks, RenderGuiPostEvent, DrawContext::{size, fill, text, text_scaled, text_width}, Registrar,
+//! KeyRegistration, ClientHost::{config_dir, mod_key_mapping, set_overlay_message}). NAO foi compilado.
+
+mod lrc;
+
+use mod_api::client::hud_layout::PoseOp;
+use mod_api::text::TextStyle;
+use lrc::Fx;
+use mod_api::*;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+
+const MOD_ID: &str = "mylyrics";
+
+/// Quantas musicas o mod declara em sounds.json: trilha 1 a 20 (assets/mylyrics/sounds/music/trackN.ogg).
+const AUDIO_TRACKS: u32 = 20;
+
+/// As teclas do mod. Todas nascem sem tecla ligada: voce liga em Controles (ou nos botoes de toque do Starling).
+const KEYS: [&str; 13] = ["toggle", "play_pause", "back", "forward", "restart", "next_file", "prev_file", "open_menu", "menu_up", "menu_down", "menu_left", "menu_right", "menu_select"];
+
+const SEEK_MS: u64 = 5_000;
+
+const README: &str = "My Lyrics: coloque aqui arquivos .lrc (letra sincronizada), um por musica.\n\
+\n\
+Teclas (ligue em Controles): proximo / anterior arquivo, tocar-pausar, voltar 5 s, avancar 5 s,\n\
+reiniciar e mostrar-esconder. Escolher um arquivo ja comeca a contar o tempo: aperte a tecla ao mesmo\n\
+tempo que voce da play na musica, e use voltar/avancar para acertar.\n";
+
+#[derive(Default)]
+struct Mod;
+
+/// As opcoes (Mods > Configuracoes), lidas a cada tick. Cores em ARGB opaco.
+#[derive(Clone, Copy)]
+struct Cfg {
+    visible: bool,
+    playing: bool,
+    track: u32,
+    offset_ms: i64,
+    color_current: u32,
+    color_next: u32,
+    scale: f32,
+    font: usize, // indice em FONTS (0 = a fonte do jogo)
+    bold: bool,
+    style: u32, // 0 normal, 1 contorno
+    shadow: bool,
+    show_next: bool,
+    show_title: bool,
+    pos_x: f32, // % da largura (centro do texto)
+    pos_y: f32, // % da altura (linha atual)
+    bg_opacity: f32, // 0..1
+    color_mode: u32, // 0 cor unica, 1 arco-iris animado
+    rainbow_speed: f32,
+    typewriter: bool,
+    big_first: bool,
+    big_scale: f32,
+    display_mode: u32, // 0 = HUD (Tela 2D), 1 = Bloco proximo (Mundo 3D)
+    block_radius: f32, // Raio em blocos para encontrar um bloco proximo
+    world_scale: f32,  // Escala do texto 3D sobre o bloco
+    block_height: f32, // Altura vertical: quantos blocos a parte de baixo do texto fica acima do chao
+    block_distance: f32, // Distancia da frase em relacao ao jogador (blocos): perto ou longe
+    block_side: f32,   // Posicao horizontal: blocos para a direita (+) ou para a esquerda (-) de onde voce olha
+    follow: bool,        // A frase acompanha o jogador (mesma distancia e direcao), sem girar
+    follow_lag: f32,     // Suavidade do acompanhamento em segundos (0 = rigido)
+    split_lines: bool,   // Divide a frase em 3 linhas, uma em cima da outra (modo mundo)
+    through_walls: bool, // Texto 3D visivel atraves dos blocos (passe extra: pode sumir com shaders)
+    shader_compat: bool, // Modo shaders: placas de nome do jogo (viram para a camera, mas aparecem com shaders)
+    avoid_blocks: bool,  // Afasta a frase de blocos para o texto nao atravessar nada (so sem 'ver atraves de blocos')
+    color_spread: f32,   // Quanto a cor muda de uma letra para a outra (0 = todas iguais)
+    entrance: u32,       // Animacao de entrada: 0 nenhuma, 1 aparecer, 2 digitar, 3 subir, 4 pop, 5 cair
+    anim_ms: f32,        // Duracao da entrada (ms)
+    idle: u32,           // Efeito continuo: 0 nenhum, 1 onda, 2 pulsar, 3 flutuar, 4 brilho
+    fx_speed: f32,       // Velocidade dos efeitos continuos
+    fade_out: bool,      // A linha some suavemente no fim
+    letter_spacing: f32, // Espaco extra entre letras (pixels da fonte)
+    line_spacing: f32,   // Distancia entre as linhas empilhadas (alturas de linha)
+    reduce_motion: bool, // Desliga animacoes e cores que andam
+    audio_enabled: bool, // Toca o audio da trilha junto com a letra
+    audio_volume: f32,   // Volume do audio do mod (0 a 1)
+}
+
+impl Default for Cfg {
+    fn default() -> Self {
+        Cfg {
+            visible: true,
+            playing: false,
+            track: 1,
+            offset_ms: 0,
+            color_current: 0xFFFF_FFFF,
+            color_next: 0xFFAA_AAAA,
+            scale: 1.2,
+            font: 2,
+            bold: false,
+            style: 0,
+            shadow: true,
+            show_next: false,
+            show_title: false,
+            pos_x: 50.0,
+            pos_y: 42.0,
+            bg_opacity: 0.0,
+            color_mode: 1,
+            rainbow_speed: 1.0,
+            typewriter: true,
+            big_first: true,
+            big_scale: 1.7,
+            display_mode: 1,
+            block_radius: 4.0,
+            world_scale: 1.0,
+            block_height: 0.5,
+            block_distance: 3.0,
+            block_side: 0.0,
+            follow: false,
+            follow_lag: 0.35,
+            split_lines: true,
+            through_walls: false,
+            shader_compat: false,
+            avoid_blocks: true,
+            color_spread: 0.05,
+            entrance: 1,
+            anim_ms: 500.0,
+            idle: 0,
+            fx_speed: 1.0,
+            fade_out: false,
+            letter_spacing: 0.0,
+            line_spacing: 1.4,
+            reduce_motion: false,
+            audio_enabled: true,
+            audio_volume: 1.0,
+        }
+    }
+}
+
+#[derive(Default)]
+struct State {
+    dir: Option<PathBuf>,
+    files: Vec<PathBuf>,
+    index: Option<usize>,
+    title: String,
+    lyrics: lrc::Lyrics,
+    playback: lrc::Playback,
+    hidden: bool,
+    cfg: Cfg,
+    track_loaded: Option<u32>,
+    was_playing: bool,
+    ticks: u32,
+    pinned_phrase: String,
+    pinned_anchor: Option<[f64; 3]>,
+    pinned_yaw: f32,
+    /// true = a ancora esta em cima de um bloco (o y guardado e o topo do bloco + 0,25); false = solta no ar.
+    pinned_grounded: bool,
+    /// Distancia, posicao horizontal e raio usados na ancora atual: se mudarem, a frase e ancorada de novo.
+    pinned_params: (f32, f32, f32),
+    phrase_counter: u32,
+    side_right_next: bool,
+    last_cam_pos: Option<[f64; 3]>,
+    last_cam_ms: Option<u64>,
+    smoothed_speed: f64,
+    menu_open: bool,
+    menu_section: usize,
+    menu_selected: usize,
+    menu_page: usize,
+    menu_visible_override: Option<bool>,
+    menu_playing_override: Option<bool>,
+    menu_color_current_override: Option<u32>,
+    menu_color_next_override: Option<u32>,
+    menu_style_override: Option<u32>,
+    menu_shadow_override: Option<bool>,
+    menu_show_next_override: Option<bool>,
+    menu_audio_override: Option<bool>,
+    menu_volume_override: Option<f32>,
+    /// Trilha (1 a AUDIO_TRACKS) a tocar no proximo tick: quem muda a letra so anota, o tick toca (precisa do host).
+    pending_audio: Option<u32>,
+    menu_show_title_override: Option<bool>,
+    menu_pos_x_override: Option<f32>,
+    menu_pos_y_override: Option<f32>,
+    menu_bg_opacity_override: Option<f32>,
+    menu_rainbow_speed_override: Option<f32>,
+    menu_big_first_override: Option<bool>,
+    menu_big_scale_override: Option<f32>,
+    menu_block_radius_override: Option<f32>,
+    menu_world_scale_override: Option<f32>,
+    menu_font_override: Option<usize>,
+    menu_color_mode_override: Option<u32>,
+    menu_display_mode_override: Option<u32>,
+    menu_scale_override: Option<f32>,
+    menu_distance_override: Option<f32>,
+    menu_height_override: Option<f32>,
+    menu_side_override: Option<f32>,
+    menu_offset_override: Option<i64>,
+    menu_bold_override: Option<bool>,
+    menu_typewriter_override: Option<bool>,
+    menu_follow_override: Option<bool>,
+    menu_follow_lag_override: Option<f32>,
+    menu_split_override: Option<bool>,
+    menu_through_override: Option<bool>,
+    menu_compat_override: Option<bool>,
+    menu_avoid_override: Option<bool>,
+    menu_spread_override: Option<f32>,
+    menu_entrance_override: Option<u32>,
+    menu_anim_ms_override: Option<f32>,
+    menu_idle_override: Option<u32>,
+    menu_fx_speed_override: Option<f32>,
+    menu_fade_out_override: Option<bool>,
+    menu_letter_spacing_override: Option<f32>,
+    menu_line_spacing_override: Option<f32>,
+    menu_reduce_motion_override: Option<bool>,
+    /// Seguir o jogador: onde a frase estava em relacao a ele quando foi ancorada, e onde ela esta agora.
+    follow_offset: Option<[f64; 3]>,
+    follow_pos: Option<[f64; 3]>,
+    follow_ms: u64,
+}
+
+/// O que o HUD precisa desenhar neste quadro.
+struct View {
+    title: String,
+    current: String,
+    next: Option<String>,
+    paused: bool,
+    hint: bool,
+    pos_ms: u64,
+    cur_start: u64,
+    cur_end: u64,
+    cfg: Cfg,
+}
+
+/// As opcoes registradas, por nome.
+static SETTINGS: OnceLock<Vec<(&'static str, SettingKey)>> = OnceLock::new();
+
+fn setting_key(name: &str) -> Option<SettingKey> {
+    SETTINGS.get()?.iter().find(|(n, _)| *n == name).map(|(_, k)| *k)
+}
+
+fn read_cfg(host: &dyn ClientHost) -> Cfg {
+    let d = Cfg::default();
+    let b = |k: &str, dv: bool| setting_key(k).and_then(|key| host.setting_bool(key).ok()).unwrap_or(dv);
+    let f = |k: &str, dv: f64| {
+        setting_key(k).and_then(|key| host.setting_f64(key).ok()).filter(|v| v.is_finite()).unwrap_or(dv)
+    };
+    let c = |k: &str, dv: u32| {
+        0xFF00_0000 | (setting_key(k).and_then(|key| host.setting_color(key).ok()).unwrap_or(dv) & 0xFF_FFFF)
+    };
+    let ch = |k: &str, dv: u32| setting_key(k).and_then(|key| host.setting_choice(key).ok()).unwrap_or(dv);
+    Cfg {
+        visible: b("visible", d.visible),
+        playing: b("playing", d.playing),
+        track: f("track", 1.0).round().max(0.0) as u32,
+        offset_ms: (f("offset", 0.0) * 1000.0) as i64,
+        color_current: c("color_current", d.color_current),
+        color_next: c("color_next", d.color_next),
+        scale: f("scale", d.scale as f64) as f32,
+        font: (ch("font", d.font as u32) as usize).min(FONTS.len() - 1),
+        bold: b("bold", false),
+        style: ch("style", 0),
+        shadow: b("shadow", d.shadow),
+        show_next: b("show_next", d.show_next),
+        show_title: b("show_title", d.show_title),
+        pos_x: f("pos_x", d.pos_x as f64) as f32,
+        pos_y: f("pos_y", d.pos_y as f64) as f32,
+        bg_opacity: (f("bg_opacity", 0.0) / 100.0) as f32,
+        color_mode: ch("color_mode", d.color_mode),
+        rainbow_speed: f("rainbow_speed", d.rainbow_speed as f64) as f32,
+        typewriter: b("typewriter", d.typewriter),
+        big_first: b("big_first", d.big_first),
+        big_scale: f("big_scale", d.big_scale as f64) as f32,
+        display_mode: ch("display_mode", d.display_mode),
+        block_radius: f("block_radius", d.block_radius as f64) as f32,
+        world_scale: f("world_scale", d.world_scale as f64) as f32,
+        block_height: f("block_height", d.block_height as f64) as f32,
+        block_distance: f("block_distance", d.block_distance as f64) as f32,
+        block_side: f("block_side", d.block_side as f64) as f32,
+        follow: b("follow", d.follow),
+        follow_lag: f("follow_lag", d.follow_lag as f64) as f32,
+        split_lines: b("split_lines", d.split_lines),
+        through_walls: b("through_walls", d.through_walls),
+        shader_compat: b("shader_compat", d.shader_compat),
+        avoid_blocks: b("avoid_blocks", d.avoid_blocks),
+        color_spread: f("color_spread", d.color_spread as f64) as f32,
+        entrance: ch("entrance", d.entrance),
+        anim_ms: f("anim_ms", d.anim_ms as f64) as f32,
+        idle: ch("idle", d.idle),
+        fx_speed: f("fx_speed", d.fx_speed as f64) as f32,
+        fade_out: b("fade_out", d.fade_out),
+        letter_spacing: f("letter_spacing", d.letter_spacing as f64) as f32,
+        line_spacing: f("line_spacing", d.line_spacing as f64) as f32,
+        reduce_motion: b("reduce_motion", d.reduce_motion),
+        audio_enabled: b("audio_enabled", d.audio_enabled),
+        audio_volume: f("audio_volume", d.audio_volume as f64) as f32,
+    }
+}
+
+static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
+    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    f(guard.get_or_insert_with(State::default))
+}
+
+fn now_ms() -> u64 {
+    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => d.as_millis() as u64,
+        Err(_) => 0,
+    }
+}
+
+impl State {
+    /// Cria a pasta (e o LEIA-ME) na primeira vez e lista os .lrc, por nome.
+    fn rescan(&mut self) {
+        let Some(dir) = self.dir.clone() else { return };
+        let _ = std::fs::create_dir_all(&dir);
+        let readme = dir.join("README.txt");
+        if !readme.exists() {
+            let _ = std::fs::write(&readme, README);
+        }
+        let mut files: Vec<PathBuf> = match std::fs::read_dir(&dir) {
+            Ok(rd) => rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().and_then(|x| x.to_str()).is_some_and(|x| x.eq_ignore_ascii_case("lrc")))
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        files.sort();
+        self.files = files;
+    }
+
+    /// Carrega o arquivo `i` da lista (0-based), parado no comeco. Mensagem so se deu certo.
+    fn load(&mut self, i: usize, now: u64) -> Option<String> {
+        let path = self.files.get(i)?.clone();
+        let title = path.file_stem().and_then(|x| x.to_str()).unwrap_or("?").to_string();
+        let text = std::fs::read_to_string(&path).ok()?;
+        let lyrics = lrc::Lyrics::parse(&text);
+        if lyrics.is_empty() {
+            return None;
+        }
+        let n = lyrics.lines.len();
+        self.lyrics = lyrics;
+        self.title = title.clone();
+        self.index = Some(i);
+        self.playback = lrc::Playback::default();
+        if self.cfg.playing {
+            self.playback.start(now);
+        }
+        Some(format!("My Lyrics: {title} ({n} linhas)"))
+    }
+
+    /// Troca de arquivo pela tecla (+1 / -1) e comeca a contar.
+    fn pick(&mut self, step: i32, now: u64) -> String {
+        self.rescan();
+        let Some(i) = lrc::cycle(self.index, self.files.len(), step) else {
+            return "My Lyrics: nenhum arquivo .lrc na pasta".to_string();
+        };
+        match self.load(i, now) {
+            Some(msg) => {
+                self.playback.start(now);
+                if effective_cfg(self).audio_enabled {
+                    self.pending_audio = self.index.map(|i| i as u32 + 1);
+                }
+                msg
+            }
+            None => "My Lyrics: nao consegui ler esse arquivo".to_string(),
+        }
+    }
+
+    /// Aplica as opcoes (a cada tick): troca de arquivo, liga/desliga o relogio.
+    fn apply(&mut self, cfg: Cfg, now: u64) -> Option<String> {
+        self.ticks = self.ticks.wrapping_add(1);
+        if self.ticks % 200 == 0 {
+            self.rescan();
+            // Sem letra ainda: tenta de novo (o arquivo pode ter chegado agora).
+            if self.lyrics.is_empty() {
+                self.track_loaded = None;
+            }
+        }
+        self.cfg = cfg;
+        let mut msg = None;
+        if self.track_loaded != Some(cfg.track) {
+            self.track_loaded = Some(cfg.track);
+            if cfg.track == 0 {
+                self.lyrics = lrc::Lyrics::default();
+                self.index = None;
+            } else {
+                msg = self.load(cfg.track as usize - 1, now);
+            }
+        }
+        if cfg.playing && !self.was_playing {
+            // "Tocando" ligado = o relogio recomeca do zero: ligue junto com o play da musica.
+            self.playback.seek(0, now);
+            self.playback.start(now);
+            // Audio nativo: a trilha do arquivo .lrc escolhido comeca junto com o relogio da letra.
+            if effective_cfg(self).audio_enabled {
+                self.pending_audio = self.index.map(|i| i as u32 + 1);
+            }
+            msg = Some("My Lyrics: tocando do inicio".to_string());
+        } else if !cfg.playing && self.was_playing {
+            self.playback.pause(now);
+        }
+        self.was_playing = cfg.playing;
+        msg
+    }
+
+    fn view(&self, now: u64) -> Option<View> {
+        if self.hidden || !self.cfg.visible {
+            return None;
+        }
+        if self.lyrics.is_empty() {
+            // Sem letra: avisa onde por os arquivos (tambem prova que o HUD desenha).
+            let dir = self.dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default();
+            return Some(View {
+                title: String::new(),
+                current: format!("My Lyrics: coloque .lrc em {dir}"),
+                next: None,
+                paused: true,
+                hint: true,
+                pos_ms: 0,
+                cur_start: 0,
+                cur_end: 0,
+                cfg: Cfg { scale: 1.0, ..effective_cfg(self) },
+            });
+        }
+        let raw = self.playback.position(now) as i64 + self.cfg.offset_ms;
+        let pos = raw.max(0) as u64;
+        // Antes da primeira linha nao mostra texto (como no video).
+        let (current, cur_start, cur_end) = match self.lyrics.current_span(pos) {
+            Some((t, s, e)) => (t.to_string(), s, e),
+            None => (String::new(), 0, 0),
+        };
+        let next = self.lyrics.next_text(pos).map(|t| t.to_string());
+        Some(View {
+            title: format!("{} [{}]", self.title, lrc::clock(pos)),
+            current,
+            next,
+            paused: !self.playback.running(),
+            hint: false,
+            pos_ms: pos,
+            cur_start,
+            cur_end,
+            cfg: effective_cfg(self),
+        })
+    }
+}
+
+/// Uma tecla do mod: devolve a mensagem para mostrar, se houver.
+fn press(id: &str, now: u64) -> Option<String> {
+    with_state(|s| match id {
+        "next_file" => Some(s.pick(1, now)),
+        "prev_file" => Some(s.pick(-1, now)),
+        "toggle" => {
+            s.hidden = !s.hidden;
+            Some(if s.hidden { "My Lyrics: escondida" } else { "My Lyrics: visivel" }.to_string())
+        }
+        "play_pause" => {
+            if s.playback.running() {
+                s.playback.pause(now);
+                Some("My Lyrics: pausado".to_string())
+            } else {
+                s.playback.start(now);
+                Some("My Lyrics: tocando".to_string())
+            }
+        }
+        "restart" => {
+            s.playback.seek(0, now);
+            s.playback.start(now);
+            if effective_cfg(s).audio_enabled {
+                s.pending_audio = s.index.map(|i| i as u32 + 1);
+            }
+            Some("My Lyrics: do inicio".to_string())
+        }
+        "back" => {
+            let pos = s.playback.position(now).saturating_sub(SEEK_MS);
+            s.playback.seek(pos, now);
+            Some(format!("My Lyrics: {}", lrc::clock(pos)))
+        }
+        "forward" => {
+            let pos = s.playback.position(now) + SEEK_MS;
+            s.playback.seek(pos, now);
+            Some(format!("My Lyrics: {}", lrc::clock(pos)))
+        }
+        "open_menu" => {
+            s.menu_open = !s.menu_open;
+            Some(if s.menu_open { "My Lyrics: menu aberto" } else { "My Lyrics: menu fechado" }.to_string())
+        }
+        "menu_up" => {
+            if !s.menu_open { s.menu_open = true; }
+            if s.menu_selected == 0 {
+                s.menu_section = (s.menu_section + 2) % 3;
+                s.menu_selected = 3;
+            } else {
+                s.menu_selected -= 1;
+            }
+            Some(format!("My Lyrics: aba {} / item {}", s.menu_section + 1, s.menu_selected + 1))
+        }
+        "menu_down" => {
+            if !s.menu_open { s.menu_open = true; }
+            if s.menu_selected >= 3 {
+                s.menu_section = (s.menu_section + 1) % 3;
+                s.menu_selected = 0;
+     
